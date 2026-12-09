@@ -260,6 +260,7 @@ async function loadAdminRows(section: string, table: string) {
         _reservation_amount_paid: first(reservation ?? {}, ["amount_paid"]),
         _reservation_remaining_balance: first(reservation ?? {}, ["remaining_balance"]),
         _reservation_payment_status: first(reservation ?? {}, ["payment_status"]),
+        _reservation_status: first(reservation ?? {}, ["status"]),
         _receipt_status: first(payment, ["proof_url"]) ? "Private receipt attached" : "Missing receipt",
       };
     });
@@ -865,7 +866,15 @@ function DataTable({ section, go, defaultFilter = "All" }: { section: string; go
               <tbody>{paginated.map((row, index) => (
                 <tr key={String(row.id ?? index)}>
                   {columns.map((column) => <td key={column.label}><Value label={column.label} value={first(row, column.keys)} /></td>)}
-                  <td onClick={(event) => event.stopPropagation()}><MoreActionsMenu
+                  <td onClick={(event) => event.stopPropagation()}>
+                    {section === "payments" && (() => {
+                      const paymentStatus = String(first(row, ["verification_status", "status"]) ?? "").toLowerCase();
+                      const bookingStatus = String(first(row, ["_reservation_status"]) ?? "").toLowerCase();
+                      return (paymentStatus === "pending" || (paymentStatus === "verified" && bookingStatus === "pending"))
+                        ? <button className="admin-row-action" onClick={() => setSelected(row)} type="button">{paymentStatus === "pending" ? "Review & Confirm Payment" : "Confirm Booking"}</button>
+                        : null;
+                    })()}
+                    <MoreActionsMenu
                     label={show(first(row, ["reservation_code", "order_code", "reference_number", "name", "id"]))}
                     items={[
                       { label: section === "reservations" ? "Open Reservation" : section === "customers" ? "View Customer Profile" : "View Details", onSelect: () => setSelected(row) },
@@ -1235,7 +1244,7 @@ function CatalogManagement({ section }: { section: "packages" | "addons" | "cate
   </>;
 }
 
-function PaymentReviewCard({ payment, onReviewed }: { payment: Row; onReviewed?: (payment: Row) => void }) {
+function PaymentReviewCard({ payment, onReviewed }: { payment: Row; onReviewed?: (payment: Row, reservation?: Row | null) => void }) {
   const [signedUrl, setSignedUrl] = useState("");
   const [proofLoading, setProofLoading] = useState(Boolean(first(payment, ["proof_url"])));
   const [busy, setBusy] = useState(false);
@@ -1243,11 +1252,17 @@ function PaymentReviewCard({ payment, onReviewed }: { payment: Row; onReviewed?:
   const statusKey = ["verification_status", "status"].find((key) => payment[key] !== null && payment[key] !== undefined) ?? "status";
   const initialStatus = String(payment[statusKey] ?? "").toLowerCase();
   const [status, setStatus] = useState(initialStatus);
+  const [reservationStatus, setReservationStatus] = useState(String(first(payment, ["_reservation_status"]) ?? "").toLowerCase());
   const proofPath = String(first(payment, ["proof_url"]) ?? "");
   const isImage = /\.(jpe?g|png|webp)$/i.test(proofPath);
   const paymentSummary = reservationPaymentSummary(payment);
+  const reservationId = String(first(payment, ["reservation_id"]) ?? "");
+  const isDemoPayment = payment.demo_mode === true;
 
-  useEffect(() => { setStatus(initialStatus); }, [initialStatus, payment.id]);
+  useEffect(() => {
+    setStatus(initialStatus);
+    setReservationStatus(String(first(payment, ["_reservation_status"]) ?? "").toLowerCase());
+  }, [initialStatus, payment.id, payment._reservation_status]);
 
   useEffect(() => {
     let active = true;
@@ -1263,15 +1278,47 @@ function PaymentReviewCard({ payment, onReviewed }: { payment: Row; onReviewed?:
     return () => { active = false; };
   }, [proofPath]);
 
+  const refreshReviewedRecords = async (nextStatus: string, reason: string | null) => {
+    const [paymentRefresh, reservationRefresh] = await Promise.all([
+      supabase.from("payments").select("*").eq("id", payment.id).single(),
+      reservationId ? supabase.from("reservations").select("*").eq("id", reservationId).single() : Promise.resolve({ data: null, error: null }),
+    ]);
+    const refreshedPayment = (paymentRefresh.data as Row | null) ?? payment;
+    const refreshedReservation = reservationRefresh.data as Row | null;
+    const updated = {
+      ...payment,
+      ...refreshedPayment,
+      [statusKey]: nextStatus,
+      rejection_reason: nextStatus === "rejected" ? reason : null,
+      review_notes: reason || null,
+      reviewed_at: new Date().toISOString(),
+      _reservation_total_amount: first(refreshedReservation ?? payment, ["total_amount", "_reservation_total_amount"]),
+      _reservation_deposit_amount: first(refreshedReservation ?? payment, ["deposit_amount", "_reservation_deposit_amount"]),
+      _reservation_amount_paid: first(refreshedReservation ?? payment, ["amount_paid", "_reservation_amount_paid"]),
+      _reservation_remaining_balance: first(refreshedReservation ?? payment, ["remaining_balance", "_reservation_remaining_balance"]),
+      _reservation_payment_status: first(refreshedReservation ?? payment, ["payment_status", "_reservation_payment_status"]),
+      _reservation_status: first(refreshedReservation ?? payment, ["status", "_reservation_status"]),
+    };
+    onReviewed?.(updated, refreshedReservation);
+    setStatus(nextStatus);
+    if (refreshedReservation?.status) setReservationStatus(String(refreshedReservation.status).toLowerCase());
+    return {
+      updated,
+      refreshedReservation,
+      refreshError: paymentRefresh.error ?? reservationRefresh.error,
+    };
+  };
+
   const review = async (decision: "verified" | "rejected") => {
     if (busy || status !== "pending") return;
     const reason = decision === "rejected"
       ? window.prompt("Enter the reason and what the customer should correct before resubmitting:")?.trim() ?? ""
-      : window.prompt("Optional payment review note. Timely non-demo proof covering the 30% deposit automatically confirms the booking when its schedule is valid:")?.trim() ?? "";
+      : window.prompt("Optional payment review note. This is recorded in the Administrator activity log:")?.trim() ?? "";
     if (decision === "rejected" && !reason) return;
     if (!window.confirm(decision === "verified"
-      ? "Accept this submitted receipt for booking review? This verifies the submitted proof only; it does not independently confirm financial settlement."
+      ? "Confirm that the payment is visible in the receiving GCash/bank account and that the reference and amount match. EVENTLY will verify the payment and attempt to confirm the booking if the required deposit and schedule checks pass."
       : "Reject this payment proof and request a corrected resubmission?")) return;
+
     setBusy(true);
     setMessage("");
     const { error } = await supabase.rpc("admin_review_payment", {
@@ -1284,50 +1331,78 @@ function PaymentReviewCard({ payment, onReviewed }: { payment: Row; onReviewed?:
       setMessage(error.message);
       return;
     }
-    const reservationId = String(first(payment, ["reservation_id"]) ?? "");
-    const [paymentRefresh, reservationRefresh] = await Promise.all([
-      supabase.from("payments").select("*").eq("id", payment.id).single(),
-      reservationId ? supabase.from("reservations").select("*").eq("id", reservationId).single() : Promise.resolve({ data: null, error: null }),
-    ]);
-    const refreshedPayment = (paymentRefresh.data as Row | null) ?? payment;
-    const refreshedReservation = reservationRefresh.data as Row | null;
-    const updated = {
-      ...payment,
-      ...refreshedPayment,
-      [statusKey]: decision,
-      rejection_reason: decision === "rejected" ? reason : null,
-      review_notes: reason || null,
-      reviewed_at: new Date().toISOString(),
-      _reservation_total_amount: first(refreshedReservation ?? payment, ["total_amount", "_reservation_total_amount"]),
-      _reservation_deposit_amount: first(refreshedReservation ?? payment, ["deposit_amount", "_reservation_deposit_amount"]),
-      _reservation_amount_paid: first(refreshedReservation ?? payment, ["amount_paid", "_reservation_amount_paid"]),
-      _reservation_remaining_balance: first(refreshedReservation ?? payment, ["remaining_balance", "_reservation_remaining_balance"]),
-      _reservation_payment_status: first(refreshedReservation ?? payment, ["payment_status", "_reservation_payment_status"]),
-    };
-    onReviewed?.(updated);
-    setStatus(decision);
-    const refreshError = paymentRefresh.error ?? reservationRefresh.error;
+
+    let approvalError = "";
+    if (decision === "verified" && reservationId && !isDemoPayment) {
+      const { error: approveError } = await supabase.rpc("evently_admin_approve_booking", {
+        p_reservation_id: reservationId,
+        p_schedule_verified: true,
+      });
+      if (approveError) approvalError = approveError.message;
+    }
+
+    const { refreshedReservation, refreshError } = await refreshReviewedRecords(decision, reason || null);
+    if (refreshError) {
+      setMessage(`${decision === "verified" ? "Payment verified" : "Payment proof rejected"}, but refreshed details could not be loaded: ${refreshError.message}`);
+    } else if (decision === "rejected") {
+      setMessage("Payment proof rejected. The customer may submit corrected proof before the original deadline.");
+    } else if (isDemoPayment) {
+      setMessage("Demo payment proof verified for review. No actual money was transferred, so this payment does not confirm the booking.");
+    } else if (refreshedReservation?.status === "confirmed") {
+      setMessage("Payment confirmed and booking confirmed. Reservation and customer tracking details refreshed.");
+    } else if (approvalError) {
+      setMessage(`Payment verified, but the booking remains pending: ${approvalError}. Resolve the listed payment or schedule requirement, then use Confirm Booking.`);
+    } else if (!reservationId) {
+      setMessage("Payment verified. This payment is not linked to a reservation, so no booking confirmation was attempted.");
+    } else {
+      setMessage(`Payment verified. The booking is currently ${String(refreshedReservation?.status ?? "pending")}; review its deposit and schedule before confirmation.`);
+    }
+
+    window.dispatchEvent(new Event("evently-admin-data-changed"));
+    window.dispatchEvent(new Event("evently-customer-bookings-changed"));
+    setBusy(false);
+  };
+
+  const confirmBooking = async () => {
+    if (busy || status !== "verified" || !reservationId || reservationStatus !== "pending" || isDemoPayment) return;
+    if (!window.confirm("Confirm this booking now? EVENTLY will recheck the verified deposit, event-day deadline, venue, and schedule conflicts.")) return;
+    setBusy(true);
+    setMessage("");
+    const { error } = await supabase.rpc("evently_admin_approve_booking", {
+      p_reservation_id: reservationId,
+      p_schedule_verified: true,
+    });
+    if (error) {
+      setBusy(false);
+      setMessage(error.message);
+      return;
+    }
+
+    const { refreshedReservation, refreshError } = await refreshReviewedRecords("verified", null);
     setMessage(refreshError
-      ? `${decision === "verified" ? "Payment proof verified" : "Payment proof rejected"}, but refreshed payment details could not be loaded: ${refreshError.message}`
-      : decision === "verified" ? "Payment proof verified. A timely sufficient deposit confirms a valid schedule automatically; payment and booking details refreshed." : "Payment proof rejected; the customer may submit corrected proof before the original deadline.");
+      ? `Booking confirmation was submitted, but refreshed details could not be loaded: ${refreshError.message}`
+      : refreshedReservation?.status === "confirmed"
+        ? "Booking confirmed successfully. Customer booking details have been refreshed."
+        : "Confirmation was submitted, but the reservation is not yet marked confirmed. Refresh and verify its status.");
     window.dispatchEvent(new Event("evently-admin-data-changed"));
     window.dispatchEvent(new Event("evently-customer-bookings-changed"));
     setBusy(false);
   };
 
   return <article className="admin-payment-review-card">
-    <header><div><strong>{show(first(payment, ["reference_number", "id"]))}</strong><small>Verification status: {paymentVerificationLabel(status)}</small><small>{show(first(payment, ["method", "payment_method"]), "method")} · {show(first(payment, ["submitted_at", "created_at"]), "created_at")}</small></div><Value label="verification status" value={paymentVerificationLabel(status)} /></header>
-     <dl><div><dt>Reservation</dt><dd>{show(first(payment, ["_reservation_code", "reservation_code", "reservation_id"]))}</dd></div><div><dt>Submitted amount</dt><dd>{show(first(payment, ["amount", "payment_amount"]), "amount")}</dd></div><div><dt>Customer</dt><dd>{show(first(payment, ["_customer_name", "customer_name", "customer_id"]))}</dd></div><div><dt>Demo mode</dt><dd>{payment.demo_mode === true ? "Demo — no actual money transfer" : "Manual payment proof"}</dd></div>{paymentSummary.total > 0 && <><div><dt>Booking payment status</dt><dd>{paymentSummary.label}</dd></div><div><dt>Verified amount</dt><dd>{money.format(paymentSummary.paid)}</dd></div><div><dt>Total booking cost</dt><dd>{money.format(paymentSummary.total)}</dd></div><div><dt>Remaining balance</dt><dd>{money.format(paymentSummary.balance)}</dd></div></>}<div><dt>Reviewed</dt><dd>{first(payment, ["reviewed_at", "verified_at"]) ? `${show(first(payment, ["reviewed_at", "verified_at"]), "created_at")} · ${show(first(payment, ["reviewed_by", "verified_by"]))}` : "Not reviewed"}</dd></div></dl>
+    <header><div><strong>{show(first(payment, ["reference_number", "id"]))}</strong><small>Verification status: {paymentVerificationLabel(status)}</small><small>Booking status: {reservationStatus || "Not linked"} · {show(first(payment, ["method", "payment_method"]), "method")} · {show(first(payment, ["submitted_at", "created_at"]), "created_at")}</small></div><Value label="verification status" value={paymentVerificationLabel(status)} /></header>
+    <dl><div><dt>Reservation</dt><dd>{show(first(payment, ["_reservation_code", "reservation_code", "reservation_id"]))}</dd></div><div><dt>Submitted amount</dt><dd>{show(first(payment, ["amount", "payment_amount"]), "amount")}</dd></div><div><dt>Customer</dt><dd>{show(first(payment, ["_customer_name", "customer_name", "customer_id"]))}</dd></div><div><dt>Demo mode</dt><dd>{isDemoPayment ? "Demo — no actual money transfer" : "Manual payment proof"}</dd></div>{paymentSummary.total > 0 && <><div><dt>Booking payment status</dt><dd>{paymentSummary.label}</dd></div><div><dt>Verified amount</dt><dd>{money.format(paymentSummary.paid)}</dd></div><div><dt>Total booking cost</dt><dd>{money.format(paymentSummary.total)}</dd></div><div><dt>Remaining balance</dt><dd>{money.format(paymentSummary.balance)}</dd></div></>}<div><dt>Reviewed</dt><dd>{first(payment, ["reviewed_at", "verified_at"]) ? `${show(first(payment, ["reviewed_at", "verified_at"]), "created_at")} · ${show(first(payment, ["reviewed_by", "verified_by"]))}` : "Not reviewed"}</dd></div></dl>
     {proofLoading && <p className="admin-payment-proof-missing">Loading private receipt for review…</p>}
     {proofPath && signedUrl && isImage && <a className="admin-payment-proof-preview" href={signedUrl} rel="noreferrer" target="_blank"><img alt="Private payment receipt preview" src={signedUrl} /><span>Open full-size receipt</span></a>}
     {proofPath && signedUrl && !isImage && <a className="admin-proof-button" href={signedUrl} rel="noreferrer" target="_blank">View private receipt</a>}
     {!proofPath && <p className="admin-payment-proof-missing">Receipt proof is missing. This payment cannot be verified.</p>}
+    {isDemoPayment && <p className="admin-payment-proof-missing">Demo payments do not represent an actual transfer and cannot be used to confirm a real booking.</p>}
     {Boolean(first(payment, ["rejection_reason", "review_notes"])) && <p className="admin-payment-review-note"><strong>Review note:</strong> {show(first(payment, ["rejection_reason", "review_notes"]))}</p>}
-    {status === "pending" && <div className="admin-payment-review-actions"><button disabled={busy || proofLoading || !signedUrl || !proofPath || !first(payment, ["reference_number"])} onClick={() => void review("verified")} type="button">{busy ? "Saving…" : proofLoading ? "Loading Receipt…" : "Verify Payment Proof"}</button><button className="is-danger" disabled={busy} onClick={() => void review("rejected")} type="button">Reject / Request Resubmission</button></div>}
-    {message && <p className={`admin-action-message ${/failed|error|cannot|denied/i.test(message) ? "is-error" : ""}`} role="status">{message}</p>}
+    {status === "pending" && <div className="admin-payment-review-actions"><button disabled={busy || proofLoading || !signedUrl || !proofPath || !first(payment, ["reference_number"])} onClick={() => void review("verified")} type="button">{busy ? "Confirming…" : proofLoading ? "Loading Receipt…" : "Confirm Payment"}</button><button className="is-danger" disabled={busy} onClick={() => void review("rejected")} type="button">Reject / Request Resubmission</button></div>}
+    {status === "verified" && reservationId && reservationStatus === "pending" && !isDemoPayment && <div className="admin-payment-review-actions"><button disabled={busy} onClick={() => void confirmBooking()} type="button">{busy ? "Confirming Booking…" : "Confirm Booking"}</button></div>}
+    {message && <p className={`admin-action-message ${/failed|error|cannot|denied|remains pending|not yet/i.test(message) ? "is-error" : ""}`} role="status">{message}</p>}
   </article>;
 }
-
 function DetailDrawer({ row, section, title, onClose, onChanged, onNavigate, openScheduleEditor = false, openRejectionModal = false, canManageReservations = false, onEditCatalog }: { row: Row; section: string; title: string; onClose: () => void; onChanged?: () => void | Promise<void>; onNavigate?: (path: string) => void; openScheduleEditor?: boolean; openRejectionModal?: boolean; canManageReservations?: boolean; onEditCatalog?: (entity: CatalogEntity, row: Row) => void }) {
   const [actionState, setActionState] = useState<LoadState>("ready");
   const actionStateRef = useRef(actionState);
@@ -1383,6 +1458,7 @@ function DetailDrawer({ row, section, title, onClose, onChanged, onNavigate, ope
       _reservation_amount_paid: reservationAmountPaid,
       _reservation_remaining_balance: reservationRemainingBalance,
       _reservation_payment_status: reservationPaymentStatus,
+      _reservation_status: first(row, ["status"]),
     })));
   }, [linkedCustomerName, linkedReservationCode, reservationAmountPaid, reservationDepositAmount, reservationPaymentStatus, reservationRemainingBalance, reservationTotalAmount, row.id, section]);
   const groups = [
@@ -1817,10 +1893,10 @@ function DetailDrawer({ row, section, title, onClose, onChanged, onNavigate, ope
            {section === "reservations" && row.cottage_selected === true && <section className="admin-detail-section"><h3>Selected add-ons</h3><dl><div><dt>Cottage</dt><dd>{money.format(Number(row.cottage_fee ?? 0))}</dd></div></dl></section>}
            {section === "reservations" && <section className="admin-detail-section"><h3>Assigned venue</h3><p><strong>{String(first(scheduleValidation ?? {}, ["resource_name"]) ?? selectedResource?.label ?? first(row, ["resource_name", "resource_key"]) ?? "No physical venue required")}</strong>{selectedResource?.location ? ` · ${selectedResource.location}` : ""}</p>{currentStatus === "pending" && effectiveResourceRequired && <button className="admin-secondary-action" disabled={actionState === "loading"} onClick={() => setScheduleEditing(true)} type="button">Change Venue / Schedule</button>}</section>}
           {section === "reservations" && currentStatus === "pending" && <section className="admin-detail-section"><h3>Audited schedule override</h3><p>Schedule changes require a reason, are checked against concurrent reservations, and are recorded for the Administrator.</p><label><span>New reservation date</span><input onChange={(event) => { setScheduleDate(event.target.value); setSchedulePersisted(false); }} type="date" value={scheduleDate} /></label><button className="admin-secondary-action" disabled={actionState === "loading"} onClick={() => setScheduleEditing(true)} type="button">Edit schedule and resource</button></section>}
-          {section === "reservations" && <section className="admin-detail-section"><h3>Payment deadline · Asia/Manila</h3><p>{first(row, ["payment_due_at"]) ? new Intl.DateTimeFormat("en-PH", { timeZone: "Asia/Manila", dateStyle: "medium", timeStyle: "short" }).format(new Date(String(first(row, ["payment_due_at"])))) : "Legacy booking — no automatic deadline until an Administrator starts one"}</p><label><span>{first(row, ["expired_at"]) ? "Reopen until" : first(row, ["payment_due_at"]) ? "Extend until" : "Start deadline until"} (Manila time)</span><input onChange={(event) => setOverrideDeadlineLocal(event.target.value)} type="datetime-local" value={overrideDeadlineLocal} /></label><button className="admin-secondary-action" disabled={actionState === "loading" || !overrideDeadlineLocal || (!first(row, ["expired_at"]) && currentStatus !== "pending")} onClick={() => void savePaymentDeadlineOverride()} type="button">{first(row, ["expired_at"]) ? "Reopen Payment Hold" : first(row, ["payment_due_at"]) ? "Extend Payment Deadline" : "Start 24-Hour Deadline"}</button></section>}
+          {section === "reservations" && <section className="admin-detail-section"><h3>Payment deadline · Asia/Manila</h3><p>{first(row, ["payment_due_at"]) ? new Intl.DateTimeFormat("en-PH", { timeZone: "Asia/Manila", dateStyle: "medium", timeStyle: "short" }).format(new Date(String(first(row, ["payment_due_at"])))) : "No deadline is recorded for this legacy booking. New bookings are automatically due by 11:59 PM on the event date."}</p><label><span>{first(row, ["expired_at"]) ? "Reopen until" : first(row, ["payment_due_at"]) ? "Extend until" : "Set manual deadline until"} (Manila time)</span><input onChange={(event) => setOverrideDeadlineLocal(event.target.value)} type="datetime-local" value={overrideDeadlineLocal} /></label><button className="admin-secondary-action" disabled={actionState === "loading" || !overrideDeadlineLocal || (!first(row, ["expired_at"]) && currentStatus !== "pending")} onClick={() => void savePaymentDeadlineOverride()} type="button">{first(row, ["expired_at"]) ? "Reopen Payment Hold" : first(row, ["payment_due_at"]) ? "Extend Payment Deadline" : "Set Manual Payment Deadline"}</button></section>}
           {section === "reservations" && currentStatus === "confirmed" && <section className="admin-detail-section"><h3>Confirmed schedule override</h3>{!scheduleEditing ? <button className="admin-secondary-action" disabled={actionState === "loading"} onClick={() => setScheduleEditing(true)} type="button">Reschedule / Reassign Resource</button> : <><label><span>New reservation date</span><input onChange={(event) => { setScheduleDate(event.target.value); setSchedulePersisted(false); }} type="date" value={scheduleDate} /></label><label><span>Physical resource</span><select onChange={(event) => { setScheduleResource(event.target.value); setSchedulePersisted(false); }} value={scheduleResource}><option value="">No resource change</option>{scheduleResources.map((resource) => <option key={resource.value} value={resource.value}>{resource.label}</option>)}</select></label><div><label><span>Start time</span><input disabled={scheduleFixed} onChange={(event) => { setScheduleStart(event.target.value); setSchedulePersisted(false); }} type="time" value={scheduleStart} /></label><label><span>End time</span><input disabled={scheduleFixed} onChange={(event) => { setScheduleEnd(event.target.value); setSchedulePersisted(false); }} type="time" value={scheduleEnd} /></label></div><button disabled={actionState === "loading" || !scheduleDate || !scheduleStart || !scheduleEnd} onClick={() => void saveReservationSchedule()} type="button">Save audited override</button><button className="admin-close-action" onClick={() => setScheduleEditing(false)} type="button">Cancel</button></>}</section>}
          {section === "reservations" && <section className="admin-detail-section"><h3>Staff recommendation</h3>{row._latest_staff_recommendation && typeof row._latest_staff_recommendation === "object" ? (() => { const recommendation = row._latest_staff_recommendation as Row; return <dl><div><dt>Recommendation</dt><dd>{show(first(recommendation, ["recommendation"]))}</dd></div><div><dt>Status</dt><dd>{show(first(recommendation, ["review_state"]))}</dd></div><div><dt>Staff member</dt><dd>{show(first(recommendation, ["staff_name", "staff_id"]))}</dd></div><div><dt>Reason</dt><dd>{show(first(recommendation, ["reason"]))}</dd></div><div><dt>Notes</dt><dd>{show(first(recommendation, ["notes"]))}</dd></div><div><dt>Submitted</dt><dd>{show(first(recommendation, ["created_at"]), "created_at")}</dd></div></dl>; })() : <p>No staff recommendation has been submitted for this reservation.</p>}</section>}
-        {section === "reservations" && <section className="admin-detail-section"><h3>Payment submissions</h3>{relatedPaymentsLoading ? <p>Loading linked payment submissions…</p> : relatedPayments.length ? <div className="admin-payment-review-list">{relatedPayments.map((payment) => <PaymentReviewCard key={String(payment.id)} onReviewed={(updated) => setRelatedPayments((current) => current.map((item) => item.id === updated.id ? updated : item))} payment={payment} />)}</div> : <p>No payment proof has been submitted for this reservation.</p>}</section>}
+        {section === "reservations" && <section className="admin-detail-section"><h3>Payment submissions</h3>{relatedPaymentsLoading ? <p>Loading linked payment submissions…</p> : relatedPayments.length ? <div className="admin-payment-review-list">{relatedPayments.map((payment) => <PaymentReviewCard key={String(payment.id)} onReviewed={(updated, refreshedReservation) => { setRelatedPayments((current) => current.map((item) => item.id === updated.id ? updated : item)); if (refreshedReservation?.status) setCurrentStatus(String(refreshedReservation.status).toLowerCase()); void onChanged?.(); }} payment={payment} />)}</div> : <p>No payment proof has been submitted for this reservation.</p>}</section>}
         {section === "reservations" && <section className="admin-detail-section"><h3>Reservation history</h3>{relatedActivity.length ? <div className="admin-history-timeline">{relatedActivity.map((activity) => <div key={String(activity.id)}><i /><span><strong>{show(first(activity, ["action"]))}</strong><small>{show(first(activity, ["description"]))}</small><time>{show(first(activity, ["created_at"]), "created_at")}</time></span></div>)}</div> : <p>No administrative history has been recorded for this reservation yet.</p>}</section>}
           {section === "reservations" && currentStatus === "pending" && <section className="admin-approval-checklist"><div><span>Automatic schedule reservation</span><strong>{scheduleValidation?.no_conflict === true && scheduleValidation?.schedule_complete === true ? "Reserved" : "Needs schedule review"}</strong></div>{scheduleValidationError && <small className="admin-schedule-error">Schedule validation unavailable: {scheduleValidationError}</small>}<small>The schedule is reserved when the booking is created. Payment verification automatically confirms eligible bookings; no separate schedule approval is required.</small></section>}
         {section === "reservations" && currentStatus === "pending" && scheduleEditing && <section className="admin-workflow-actions admin-schedule-editor"><h3>Edit schedule</h3><p>{scheduleFixed ? "This package uses a fixed tour schedule. Times are locked to the configured package." : "Assign the agreed schedule. An end time earlier than the start time is treated as the following day."}</p><div className="admin-schedule-context"><span>Reservation</span><strong>{show(first(row, ["reservation_code", "id"]))}</strong><span>Package</span><strong>{show(first(row, ["package_name", "package_id"]))}</strong><span>Variant</span><strong>{show(first(row, ["package_variant", "package_variant_id"]))}</strong><span>Duration</span><strong>{durationLabel}</strong></div><label><span>Reservation date</span><input disabled type="date" value={scheduleDate} /></label>{effectiveResourceRequired ? <label><span>Physical venue or resource</span><select required onChange={(event) => { setScheduleResource(event.target.value); setSchedulePersisted(false); }} value={scheduleResource}><option value="">Select a configured resource</option>{scheduleResources.map((resource) => <option key={resource.value} value={resource.value}>{resource.label}{resource.location ? ` · ${resource.location}` : ""}</option>)}</select></label> : <p className="admin-schedule-shared">No exclusive Evently resource is required for this package.</p>}{scheduleResourceError && <p className="admin-schedule-error" role="alert">{scheduleResourceError}</p>}<div><label><span>Start time</span><input disabled={scheduleFixed} onChange={(event) => { setScheduleStart(event.target.value); setSchedulePersisted(false); }} type="time" value={scheduleStart} /></label><label><span>End time</span><input disabled={scheduleFixed} onChange={(event) => { setScheduleEnd(event.target.value); setSchedulePersisted(false); }} type="time" value={scheduleEnd} /></label></div><div className="admin-schedule-actions"><button className="admin-secondary-action" disabled={actionState === "loading"} onClick={() => { setScheduleStart(String(first(row, ["start_time"]) ?? scheduleStart).slice(0, 5)); setScheduleEnd(String(first(row, ["end_time"]) ?? scheduleEnd).slice(0, 5)); setScheduleResource(String(first(row, ["resource_key"]) ?? "")); setSchedulePersisted(true); setScheduleEditing(false); }} type="button">Cancel</button>{scheduleResourceRequired && <button disabled={actionState === "loading" || Boolean(scheduleResourceError) || !scheduleResource || !scheduleStart || !scheduleEnd} onClick={() => void saveReservationSchedule()} type="button">{actionState === "loading" ? "Saving…" : "Save Schedule"}</button>}</div></section>}
