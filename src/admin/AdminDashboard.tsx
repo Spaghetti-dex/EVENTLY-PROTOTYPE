@@ -1321,72 +1321,145 @@ function PaymentReviewCard({ payment, onReviewed }: { payment: Row; onReviewed?:
 
     setBusy(true);
     setMessage("");
-    const { error } = await supabase.rpc("admin_review_payment", {
-      p_decision: decision,
-      p_payment_id: String(payment.id ?? ""),
-      p_reason: reason || null,
-    });
-    if (error) {
-      setBusy(false);
-      setMessage(error.message);
-      return;
-    }
-
-    let approvalError = "";
-    if (decision === "verified" && reservationId && !isDemoPayment) {
-      const { error: approveError } = await supabase.rpc("evently_admin_approve_booking", {
-        p_reservation_id: reservationId,
-        p_schedule_verified: true,
+    let paymentReviewed = false;
+    try {
+      const { error } = await supabase.rpc("admin_review_payment", {
+        p_decision: decision,
+        p_payment_id: String(payment.id ?? ""),
+        p_reason: reason || null,
       });
-      if (approveError) approvalError = approveError.message;
-    }
+      if (error) throw error;
+      paymentReviewed = true;
 
-    const { refreshedReservation, refreshError } = await refreshReviewedRecords(decision, reason || null);
-    if (refreshError) {
-      setMessage(`${decision === "verified" ? "Payment verified" : "Payment proof rejected"}, but refreshed details could not be loaded: ${refreshError.message}`);
-    } else if (decision === "rejected") {
-      setMessage("Payment proof rejected. The customer may submit corrected proof before the original deadline.");
-    } else if (isDemoPayment) {
-      setMessage("Demo payment proof verified for review. No actual money was transferred, so this payment does not confirm the booking.");
-    } else if (refreshedReservation?.status === "confirmed") {
-      setMessage("Payment confirmed and booking confirmed. Reservation and customer tracking details refreshed.");
-    } else if (approvalError) {
-      setMessage(`Payment verified, but the booking remains pending: ${approvalError}. Resolve the listed payment or schedule requirement, then use Confirm Booking.`);
-    } else if (!reservationId) {
-      setMessage("Payment verified. This payment is not linked to a reservation, so no booking confirmation was attempted.");
-    } else {
-      setMessage(`Payment verified. The booking is currently ${String(refreshedReservation?.status ?? "pending")}; review its deposit and schedule before confirmation.`);
-    }
+      let approvalError = "";
+      let approvalStatus = "";
+      if (decision === "verified" && reservationId && !isDemoPayment) {
+        const { data: approvalData, error: approveError } = await supabase.rpc("evently_admin_approve_booking", {
+          p_reservation_id: reservationId,
+          p_schedule_verified: true,
+        });
+        if (approveError) approvalError = approveError.message;
+        else approvalStatus = String((approvalData as { status?: string } | null)?.status ?? "").toLowerCase();
+        if (approvalStatus === "confirmed") setReservationStatus("confirmed");
+      }
 
-    window.dispatchEvent(new Event("evently-admin-data-changed"));
-    window.dispatchEvent(new Event("evently-customer-bookings-changed"));
-    setBusy(false);
+      const { refreshedReservation, refreshError } = await refreshReviewedRecords(decision, reason || null);
+      if (refreshedReservation?.status === "confirmed" || approvalStatus === "confirmed") {
+        setReservationStatus("confirmed");
+      }
+
+      if (refreshError) {
+        setMessage(approvalStatus === "confirmed" || refreshedReservation?.status === "confirmed"
+          ? `Payment verified and booking confirmed. The page could not reload the latest details: ${refreshError.message}`
+          : `${decision === "verified" ? "Payment verified" : "Payment proof rejected"}, but refreshed details could not be loaded: ${refreshError.message}`);
+      } else if (decision === "rejected") {
+        setMessage("Payment proof rejected. The customer may submit corrected proof before the original deadline.");
+      } else if (isDemoPayment) {
+        setMessage("Demo payment proof verified for review. No actual money was transferred, so this payment does not confirm the booking.");
+      } else if (approvalStatus === "confirmed" || refreshedReservation?.status === "confirmed") {
+        setMessage("Payment verified and booking confirmed. Reservation and customer tracking details refreshed.");
+      } else if (approvalError) {
+        setMessage(`Payment verified, but the booking remains pending: ${approvalError}`);
+      } else if (!reservationId) {
+        setMessage("Payment verified. This payment is not linked to a reservation, so no booking confirmation was attempted.");
+      } else {
+        setMessage(`Payment verified. The booking is currently ${String(refreshedReservation?.status ?? "pending")}; use Confirm Booking after the payment and schedule requirements are satisfied.`);
+      }
+
+      window.dispatchEvent(new Event("evently-admin-data-changed"));
+      window.dispatchEvent(new Event("evently-customer-bookings-changed"));
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      setMessage(paymentReviewed
+        ? `Payment review was saved, but the booking confirmation step failed: ${detail}`
+        : `Payment review failed: ${detail}`);
+      if (paymentReviewed) {
+        window.dispatchEvent(new Event("evently-admin-data-changed"));
+        window.dispatchEvent(new Event("evently-customer-bookings-changed"));
+      }
+    } finally {
+      setBusy(false);
+    }
   };
 
   const confirmBooking = async () => {
-    if (busy || status !== "verified" || !reservationId || reservationStatus !== "pending" || isDemoPayment) return;
-    if (!window.confirm("Confirm this booking now? EVENTLY will recheck the verified deposit, event-day deadline, venue, and schedule conflicts.")) return;
-    setBusy(true);
-    setMessage("");
-    const { error } = await supabase.rpc("evently_admin_approve_booking", {
-      p_reservation_id: reservationId,
-      p_schedule_verified: true,
-    });
-    if (error) {
-      setBusy(false);
-      setMessage(error.message);
+    if (busy) return;
+    if (!reservationId) {
+      setMessage("This payment is not linked to a reservation. Open the reservation record to confirm its status.");
       return;
     }
+    if (isDemoPayment) {
+      setMessage("Demo payments cannot confirm a real booking because no actual money was transferred.");
+      return;
+    }
+    if (status !== "verified") {
+      setMessage("Verify the payment first. Booking confirmation is only available after payment verification.");
+      return;
+    }
+    if (reservationStatus === "confirmed") {
+      setMessage("This booking is already confirmed.");
+      return;
+    }
+    if (!window.confirm("Confirm this booking now? EVENTLY will recheck the verified deposit, event-day deadline, venue, and schedule conflicts.")) return;
 
-    const { refreshedReservation, refreshError } = await refreshReviewedRecords("verified", null);
-    setMessage(refreshError
-      ? `Booking confirmation was submitted, but refreshed details could not be loaded: ${refreshError.message}`
-      : refreshedReservation?.status === "confirmed"
-        ? "Booking confirmed successfully. Customer booking details have been refreshed."
-        : "Confirmation was submitted, but the reservation is not yet marked confirmed. Refresh and verify its status.");
-    window.dispatchEvent(new Event("evently-admin-data-changed"));
-    window.dispatchEvent(new Event("evently-customer-bookings-changed"));
-    setBusy(false);
+    setBusy(true);
+    setMessage("");
+    try {
+      const { data: approvalData, error } = await supabase.rpc("evently_admin_approve_booking", {
+        p_reservation_id: reservationId,
+        p_schedule_verified: true,
+      });
+      if (error) throw error;
+
+      const approvalStatus = String((approvalData as { status?: string } | null)?.status ?? "").toLowerCase();
+      if (approvalStatus !== "confirmed") {
+        throw new Error("The approval service did not return a confirmed booking status. Refresh the reservation and check its current status.");
+      }
+
+      // The RPC response is authoritative. Update the card immediately, then
+      // reconcile it against the reservation row so a stale read cannot hide success.
+      setReservationStatus("confirmed");
+      const { refreshedReservation, refreshError } = await refreshReviewedRecords("verified", null);
+      if (refreshedReservation?.status === "confirmed") {
+        setReservationStatus("confirmed");
+        setMessage("Booking confirmed successfully. Customer booking details have been refreshed.");
+      } else if (refreshError) {
+        setReservationStatus("confirmed");
+        setMessage(`Booking confirmed in the database, but the page could not reload the latest details: ${refreshError.message}`);
+      } else {
+        setReservationStatus("confirmed");
+        setMessage("The database confirmed this booking. The reservation list may need a refresh to display the updated status.");
+      }
+
+      window.dispatchEvent(new Event("evently-admin-data-changed"));
+      window.dispatchEvent(new Event("evently-customer-bookings-changed"));
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      // A lost network response can happen after the database committed. Read
+      // the reservation back before telling the administrator that it failed.
+      let actualStatus = "";
+      try {
+        const { data: latestReservation } = await supabase
+          .from("reservations")
+          .select("status")
+          .eq("id", reservationId)
+          .maybeSingle();
+        actualStatus = String(latestReservation?.status ?? "").toLowerCase();
+      } catch {
+        // Preserve the original RPC error if the reconciliation read also fails.
+      }
+
+      if (actualStatus === "confirmed") {
+        setReservationStatus("confirmed");
+        setMessage("Booking is confirmed in the database. The confirmation response was interrupted, but the saved status has been verified.");
+        window.dispatchEvent(new Event("evently-admin-data-changed"));
+        window.dispatchEvent(new Event("evently-customer-bookings-changed"));
+      } else {
+        setMessage(`Booking was not confirmed: ${detail}`);
+      }
+    } finally {
+      setBusy(false);
+    }
   };
 
   return <article className="admin-payment-review-card">
@@ -1399,7 +1472,7 @@ function PaymentReviewCard({ payment, onReviewed }: { payment: Row; onReviewed?:
     {isDemoPayment && <p className="admin-payment-proof-missing">Demo payments do not represent an actual transfer and cannot be used to confirm a real booking.</p>}
     {Boolean(first(payment, ["rejection_reason", "review_notes"])) && <p className="admin-payment-review-note"><strong>Review note:</strong> {show(first(payment, ["rejection_reason", "review_notes"]))}</p>}
     {status === "pending" && <div className="admin-payment-review-actions"><button disabled={busy || proofLoading || !signedUrl || !proofPath || !first(payment, ["reference_number"])} onClick={() => void review("verified")} type="button">{busy ? "Confirming…" : proofLoading ? "Loading Receipt…" : "Confirm Payment"}</button><button className="is-danger" disabled={busy} onClick={() => void review("rejected")} type="button">Reject / Request Resubmission</button></div>}
-    {status === "verified" && reservationId && reservationStatus === "pending" && !isDemoPayment && <div className="admin-payment-review-actions"><button disabled={busy} onClick={() => void confirmBooking()} type="button">{busy ? "Confirming Booking…" : "Confirm Booking"}</button></div>}
+    {status === "verified" && reservationId && !isDemoPayment && <div className="admin-payment-review-actions">{reservationStatus === "confirmed" ? <button disabled type="button">Booking Confirmed</button> : <button disabled={busy || (reservationStatus !== "pending" && Boolean(reservationStatus))} onClick={() => void confirmBooking()} type="button">{busy ? "Confirming Booking…" : "Confirm Booking"}</button>}</div>}
     {message && <p className={`admin-action-message ${/failed|error|cannot|denied|remains pending|not yet/i.test(message) ? "is-error" : ""}`} role="status">{message}</p>}
   </article>;
 }
