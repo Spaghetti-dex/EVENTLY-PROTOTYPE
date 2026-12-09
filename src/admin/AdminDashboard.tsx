@@ -532,6 +532,9 @@ function ReservationsView({ go, canManageReservations }: { go: (path: string) =>
     return new Date(today.getFullYear(), today.getMonth(), 1);
   });
   const [selected, setSelected] = useState<Row | null>(null);
+  const [completingReservationId, setCompletingReservationId] = useState("");
+  const [completionMessage, setCompletionMessage] = useState("");
+  const completionLock = useRef(false);
   const [rejectTarget, setRejectTarget] = useState("");
   const [scheduleEditTarget, setScheduleEditTarget] = useState("");
   const [page, setPage] = useState(1);
@@ -548,6 +551,52 @@ function ReservationsView({ go, canManageReservations }: { go: (path: string) =>
       setState("error");
     }
   }, []);
+  const completeBooking = async (row: Row) => {
+    const reservationId = String(row.id ?? "");
+    const reservationCode = show(first(row, ["reservation_code", "id"]));
+    if (!canManageReservations) {
+      setCompletionMessage("Only an Owner or Admin can complete bookings.");
+      return;
+    }
+    if (!reservationId || normalizedStatus(row) !== "confirmed" || completionLock.current) return;
+    if (!window.confirm(`Complete booking ${reservationCode}? The reservation status will be updated and the customer will be notified.`)) return;
+
+    completionLock.current = true;
+    setCompletingReservationId(reservationId);
+    setCompletionMessage("");
+    try {
+      const { error: transitionError } = await supabase.rpc("admin_transition_reservation", {
+        p_reservation_id: reservationId,
+        p_status: "completed",
+        p_reason: null,
+      });
+      if (transitionError) throw transitionError;
+
+      const { data: refreshed, error: refreshError } = await supabase
+        .from("reservations")
+        .select("id,status")
+        .eq("id", reservationId)
+        .single();
+      if (refreshError) {
+        setCompletionMessage(`Booking ${reservationCode} was completed, but its updated status could not be reloaded: ${refreshError.message}`);
+      } else {
+        const savedStatus = String(first((refreshed ?? {}) as Row, ["status"]) ?? "").toLowerCase();
+        setCompletionMessage(savedStatus === "completed"
+          ? `Booking ${reservationCode} marked as completed.`
+          : `Completion was submitted, but the saved status is "${savedStatus || "unknown"}". Refresh and verify the booking.`);
+      }
+
+      await load(true);
+      window.dispatchEvent(new Event("evently-admin-data-changed"));
+      window.dispatchEvent(new Event("evently-customer-bookings-changed"));
+    } catch (completionError) {
+      const message = completionError instanceof Error ? completionError.message : String(completionError);
+      setCompletionMessage(`Could not complete booking: ${message}`);
+    } finally {
+      completionLock.current = false;
+      setCompletingReservationId("");
+    }
+  };
   useEffect(() => {
     void load();
     const refresh = () => { void load(true); };
@@ -661,6 +710,7 @@ function ReservationsView({ go, canManageReservations }: { go: (path: string) =>
       <div className="admin-filter-tabs admin-status-tabs" role="tablist" aria-label="Reservation status">
         {statusTabs.map((item) => <button aria-selected={statusFilter === item} className={statusFilter === item ? "is-active" : ""} key={item} onClick={() => setStatusFilter(item)} role="tab" type="button">{item === "All" ? "All Reservations" : item}<b>{counts[item]}</b></button>)}
       </div>
+      {completionMessage && <p className={`admin-action-message ${/could not|failed|error|verify/i.test(completionMessage) ? "is-error" : ""}`} role="status">{completionMessage}</p>}
       <section className="admin-card admin-table-card admin-reservations-card" id="reservation-records" ref={recordsRef}>
         <div className="admin-card-heading"><div><h2>{selectedDate ? `Reservations for ${selectedDateLabel}` : "Reservation records"}</h2><p>{visible.length} matching live booking{visible.length === 1 ? "" : "s"}</p></div>{selectedDate && <button className="admin-quiet-button" onClick={() => setSelectedDate("")} type="button">Clear Date Filter</button>}</div>
         {!visible.length ? <div className="admin-empty"><strong>{selectedDate ? `No reservations for ${selectedDateLabel}` : "No reservations match these filters"}</strong><p>{selectedDate ? "Choose another date or clear the date filter to see all reservations." : "Clear a filter or refresh to load the latest Supabase records."}</p></div> : <>
@@ -678,6 +728,13 @@ function ReservationsView({ go, canManageReservations }: { go: (path: string) =>
                 <td data-label="Payment"><Value label="payment status" value={first(row, ["payment_status"])} /></td>
                 <td data-label="Booking"><Value label="status" value={first(row, ["status"])} /></td>
                 <td data-label="Action" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
+                  {canManageReservations && normalizedStatus(row) === "confirmed" && <button
+                    aria-label={`Complete booking ${show(first(row, ["reservation_code", "id"]))}`}
+                    className="admin-row-action"
+                    disabled={Boolean(completingReservationId)}
+                    onClick={() => void completeBooking(row)}
+                    type="button"
+                  >{completingReservationId === String(row.id) ? "Completing…" : "Complete This Booking"}</button>}
                   <MoreActionsMenu
                     label={show(first(row, ["reservation_code", "id"]))}
                     items={[
@@ -1704,13 +1761,19 @@ function DetailDrawer({ row, section, title, onClose, onChanged, onNavigate, ope
       : section === "orders"
         ? supabase.rpc("admin_transition_order", { p_order_id: id, p_status: action })
         : supabase.rpc("admin_review_payment", { p_decision: action, p_payment_id: id, p_reason: reason });
-    const { error } = await request;
-    if (error) {
+    let transitionErrorMessage = "";
+    try {
+      const { error } = await request;
+      if (error) transitionErrorMessage = error.message;
+    } catch (mutationError) {
+      transitionErrorMessage = mutationError instanceof Error ? mutationError.message : String(mutationError);
+    }
+    if (transitionErrorMessage) {
       actionLock.current = false;
       setActionState("error");
       setActionMessage(section === "reservations"
-        ? `Could not ${rejectedReservation ? "reject" : "update"} reservation status: ${error.message}`
-        : error.message);
+        ? `Could not ${rejectedReservation ? "reject" : "update"} reservation status: ${transitionErrorMessage}`
+        : transitionErrorMessage);
       if (rejectedReservation) setRejectionOpen(true);
       return;
     }
@@ -1761,7 +1824,7 @@ function DetailDrawer({ row, section, title, onClose, onChanged, onNavigate, ope
         {section === "reservations" && <section className="admin-detail-section"><h3>Reservation history</h3>{relatedActivity.length ? <div className="admin-history-timeline">{relatedActivity.map((activity) => <div key={String(activity.id)}><i /><span><strong>{show(first(activity, ["action"]))}</strong><small>{show(first(activity, ["description"]))}</small><time>{show(first(activity, ["created_at"]), "created_at")}</time></span></div>)}</div> : <p>No administrative history has been recorded for this reservation yet.</p>}</section>}
           {section === "reservations" && currentStatus === "pending" && <section className="admin-approval-checklist"><div><span>Automatic schedule reservation</span><strong>{scheduleValidation?.no_conflict === true && scheduleValidation?.schedule_complete === true ? "Reserved" : "Needs schedule review"}</strong></div>{scheduleValidationError && <small className="admin-schedule-error">Schedule validation unavailable: {scheduleValidationError}</small>}<small>The schedule is reserved when the booking is created. Payment verification automatically confirms eligible bookings; no separate schedule approval is required.</small></section>}
         {section === "reservations" && currentStatus === "pending" && scheduleEditing && <section className="admin-workflow-actions admin-schedule-editor"><h3>Edit schedule</h3><p>{scheduleFixed ? "This package uses a fixed tour schedule. Times are locked to the configured package." : "Assign the agreed schedule. An end time earlier than the start time is treated as the following day."}</p><div className="admin-schedule-context"><span>Reservation</span><strong>{show(first(row, ["reservation_code", "id"]))}</strong><span>Package</span><strong>{show(first(row, ["package_name", "package_id"]))}</strong><span>Variant</span><strong>{show(first(row, ["package_variant", "package_variant_id"]))}</strong><span>Duration</span><strong>{durationLabel}</strong></div><label><span>Reservation date</span><input disabled type="date" value={scheduleDate} /></label>{effectiveResourceRequired ? <label><span>Physical venue or resource</span><select required onChange={(event) => { setScheduleResource(event.target.value); setSchedulePersisted(false); }} value={scheduleResource}><option value="">Select a configured resource</option>{scheduleResources.map((resource) => <option key={resource.value} value={resource.value}>{resource.label}{resource.location ? ` · ${resource.location}` : ""}</option>)}</select></label> : <p className="admin-schedule-shared">No exclusive Evently resource is required for this package.</p>}{scheduleResourceError && <p className="admin-schedule-error" role="alert">{scheduleResourceError}</p>}<div><label><span>Start time</span><input disabled={scheduleFixed} onChange={(event) => { setScheduleStart(event.target.value); setSchedulePersisted(false); }} type="time" value={scheduleStart} /></label><label><span>End time</span><input disabled={scheduleFixed} onChange={(event) => { setScheduleEnd(event.target.value); setSchedulePersisted(false); }} type="time" value={scheduleEnd} /></label></div><div className="admin-schedule-actions"><button className="admin-secondary-action" disabled={actionState === "loading"} onClick={() => { setScheduleStart(String(first(row, ["start_time"]) ?? scheduleStart).slice(0, 5)); setScheduleEnd(String(first(row, ["end_time"]) ?? scheduleEnd).slice(0, 5)); setScheduleResource(String(first(row, ["resource_key"]) ?? "")); setSchedulePersisted(true); setScheduleEditing(false); }} type="button">Cancel</button>{scheduleResourceRequired && <button disabled={actionState === "loading" || Boolean(scheduleResourceError) || !scheduleResource || !scheduleStart || !scheduleEnd} onClick={() => void saveReservationSchedule()} type="button">{actionState === "loading" ? "Saving…" : "Save Schedule"}</button>}</div></section>}
-         {section === "reservations" && <section className="admin-workflow-actions admin-drawer-actions"><h3>Reservation actions</h3><p>Schedule assignment happens automatically when the booking is accepted. A sufficient verified deposit confirms the booking.</p><div>{currentStatus === "pending" && <button className="admin-secondary-action" disabled={actionState === "loading"} onClick={() => setScheduleEditing(true)} type="button">Edit Schedule</button>}{currentStatus === "pending" && <button className="is-danger" disabled={actionState === "loading"} onClick={() => { setRejectionReason(""); setRejectionOpen(true); }} type="button">Reject Booking</button>}{currentStatus === "confirmed" && <button disabled={actionState === "loading"} onClick={() => void mutate("completed")} type="button">Mark Completed</button>}{["pending", "confirmed"].includes(currentStatus) && <button className="is-danger" disabled={actionState === "loading"} onClick={() => void mutate("cancelled")} type="button">Cancel / Release Schedule</button>}<button className="admin-close-action" onClick={onClose} type="button">Close</button></div></section>}
+         {section === "reservations" && <section className="admin-workflow-actions admin-drawer-actions"><h3>Reservation actions</h3><p>Schedule assignment happens automatically when the booking is accepted. A sufficient verified deposit confirms the booking.</p><div>{currentStatus === "pending" && <button className="admin-secondary-action" disabled={actionState === "loading"} onClick={() => setScheduleEditing(true)} type="button">Edit Schedule</button>}{currentStatus === "pending" && <button className="is-danger" disabled={actionState === "loading"} onClick={() => { setRejectionReason(""); setRejectionOpen(true); }} type="button">Reject Booking</button>}{currentStatus === "confirmed" && <button disabled={actionState === "loading"} onClick={() => void mutate("completed")} type="button">Complete This Booking</button>}{["pending", "confirmed"].includes(currentStatus) && <button className="is-danger" disabled={actionState === "loading"} onClick={() => void mutate("cancelled")} type="button">Cancel / Release Schedule</button>}<button className="admin-close-action" onClick={onClose} type="button">Close</button></div></section>}
          {rejectionOpen && typeof document !== "undefined" && createPortal(
            <div className="admin-modal-wrap admin-rejection-modal-wrap">
              <button aria-label="Close rejection confirmation" className="admin-modal-backdrop" disabled={actionState === "loading"} onClick={() => setRejectionOpen(false)} type="button" />
