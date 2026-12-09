@@ -768,6 +768,8 @@ function DataTable({ section, go, defaultFilter = "All" }: { section: string; go
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<Row | null>(null);
   const [rejectOnOpen, setRejectOnOpen] = useState(false);
+  const [confirmingBookingId, setConfirmingBookingId] = useState("");
+  const [bookingActionMessage, setBookingActionMessage] = useState("");
   const [filter, setFilter] = useState(defaultFilter);
   const [page, setPage] = useState(1);
   const pageSize = 12;
@@ -808,6 +810,73 @@ function DataTable({ section, go, defaultFilter = "All" }: { section: string; go
     const match = rows.find((row) => String(row.id) === recordId);
     if (match) setSelected(match);
   }, [rows]);
+  const confirmBookingFromPayment = async (row: Row) => {
+    const reservationId = String(first(row, ["reservation_id"]) ?? "");
+    const reservationCode = show(first(row, ["_reservation_code", "reservation_code", "reservation_id"]));
+    if (!reservationId) {
+      setBookingActionMessage("This payment is not linked to a reservation. Open its details to inspect the payment record.");
+      return;
+    }
+    if (String(first(row, ["status", "verification_status"]) ?? "").toLowerCase() !== "verified") {
+      setBookingActionMessage("Verify the payment first. Only verified payments can be used to confirm a booking.");
+      return;
+    }
+    if (row.demo_mode === true || String(row.demo_mode).toLowerCase() === "true") {
+      setBookingActionMessage("Demo payments cannot confirm a real booking because no actual money was transferred.");
+      return;
+    }
+    if (String(first(row, ["_reservation_status"]) ?? "").toLowerCase() !== "pending") {
+      setBookingActionMessage("This reservation is no longer pending. Refresh the table to see its latest status.");
+      return;
+    }
+    if (confirmingBookingId) return;
+    if (!window.confirm(`Confirm booking ${reservationCode}? EVENTLY will recheck the verified deposit, event-day deadline, venue, and schedule conflicts.`)) return;
+
+    setConfirmingBookingId(reservationId);
+    setBookingActionMessage("");
+    try {
+      const { data, error: approvalError } = await supabase.rpc("evently_admin_approve_booking", {
+        p_reservation_id: reservationId,
+        p_schedule_verified: true,
+      });
+      if (approvalError) throw approvalError;
+      const savedStatus = String((data as { status?: string } | null)?.status ?? "").toLowerCase();
+      if (savedStatus !== "confirmed") {
+        throw new Error("The approval service did not return a confirmed status. Refresh the reservation and check its current status.");
+      }
+
+      setBookingActionMessage(`Booking ${reservationCode} confirmed successfully.`);
+      await load(true);
+      window.dispatchEvent(new Event("evently-admin-data-changed"));
+      window.dispatchEvent(new Event("evently-customer-bookings-changed"));
+    } catch (actionError) {
+      const detail = actionError && typeof actionError === "object" && "message" in actionError
+        ? String((actionError as { message?: unknown }).message ?? "Unknown error")
+        : actionError instanceof Error ? actionError.message : String(actionError);
+      let actualStatus = "";
+      try {
+        const { data: latestReservation } = await supabase
+          .from("reservations")
+          .select("status")
+          .eq("id", reservationId)
+          .maybeSingle();
+        actualStatus = String(latestReservation?.status ?? "").toLowerCase();
+      } catch {
+        // Keep the approval error if the status reconciliation request also fails.
+      }
+      if (actualStatus === "confirmed") {
+        setBookingActionMessage(`Booking ${reservationCode} is confirmed. The saved status was verified after an interrupted response.`);
+        await load(true);
+        window.dispatchEvent(new Event("evently-admin-data-changed"));
+        window.dispatchEvent(new Event("evently-customer-bookings-changed"));
+      } else {
+        setBookingActionMessage(`Booking was not confirmed: ${detail}`);
+      }
+    } finally {
+      setConfirmingBookingId("");
+    }
+  };
+
   const visible = useMemo(() => {
     const term = search.trim().toLowerCase();
     return rows.filter((row) => {
@@ -854,6 +923,7 @@ function DataTable({ section, go, defaultFilter = "All" }: { section: string; go
         <div className="admin-toolbar-actions"><button className="admin-quiet-button" onClick={() => void load()} type="button"><Icon name="refresh" /> Refresh</button><button className="admin-secondary-button" disabled={!visible.length} onClick={exportCsv} type="button">Export CSV</button></div>
       </div>
       {filters.length > 0 && <div className="admin-filter-tabs" role="group" aria-label={`${section} filters`}>{filters.map((item) => <button className={filter === item ? "is-active" : ""} key={item} onClick={() => setFilter(item)} type="button">{item}</button>)}</div>}
+      {bookingActionMessage && <p className={`admin-action-message ${/not confirmed|cannot|error|failed|only verified|not linked/i.test(bookingActionMessage) ? "is-error" : ""}`} role="status">{bookingActionMessage}</p>}
       {section === "payments" && <div className="admin-mini-stats">{["pending", "verified", "rejected"].map((item) => <div key={item}><span className={`admin-status admin-status--${statusTone(item)}`}>{item}</span><strong>{rows.filter((row) => String(first(row, ["verification_status", "payment_status", "status"]) ?? "").toLowerCase() === item).length}</strong><small>payments</small></div>)}</div>}
       <section className="admin-card admin-table-card">
         <div className="admin-card-heading"><div><h2>{sections.find(([path]) => path === section)?.[1]}</h2><p>{visible.length} live record{visible.length === 1 ? "" : "s"}</p></div></div>
@@ -870,9 +940,11 @@ function DataTable({ section, go, defaultFilter = "All" }: { section: string; go
                     {section === "payments" && (() => {
                       const paymentStatus = String(first(row, ["verification_status", "status"]) ?? "").toLowerCase();
                       const bookingStatus = String(first(row, ["_reservation_status"]) ?? "").toLowerCase();
-                      return (paymentStatus === "pending" || (paymentStatus === "verified" && bookingStatus === "pending"))
-                        ? <button className="admin-row-action" onClick={() => setSelected(row)} type="button">{paymentStatus === "pending" ? "Review & Confirm Payment" : "Confirm Booking"}</button>
-                        : null;
+                      return paymentStatus === "pending"
+                        ? <button className="admin-row-action" onClick={() => setSelected(row)} type="button">Review Payment</button>
+                        : paymentStatus === "verified" && bookingStatus === "pending"
+                          ? <button className="admin-row-action" disabled={Boolean(confirmingBookingId)} onClick={() => void confirmBookingFromPayment(row)} type="button">{confirmingBookingId === String(row.reservation_id) ? "Confirming…" : "Confirm Booking"}</button>
+                          : null;
                     })()}
                     <MoreActionsMenu
                     label={show(first(row, ["reservation_code", "order_code", "reference_number", "name", "id"]))}
