@@ -1369,7 +1369,9 @@ function PaymentReviewCard({ payment, onReviewed }: { payment: Row; onReviewed?:
       window.dispatchEvent(new Event("evently-admin-data-changed"));
       window.dispatchEvent(new Event("evently-customer-bookings-changed"));
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
+      const detail = error && typeof error === "object" && "message" in error
+        ? String((error as { message?: unknown }).message ?? "Unknown error")
+        : error instanceof Error ? error.message : String(error);
       setMessage(paymentReviewed
         ? `Payment review was saved, but the booking confirmation step failed: ${detail}`
         : `Payment review failed: ${detail}`);
@@ -1434,7 +1436,9 @@ function PaymentReviewCard({ payment, onReviewed }: { payment: Row; onReviewed?:
       window.dispatchEvent(new Event("evently-admin-data-changed"));
       window.dispatchEvent(new Event("evently-customer-bookings-changed"));
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
+      const detail = error && typeof error === "object" && "message" in error
+        ? String((error as { message?: unknown }).message ?? "Unknown error")
+        : error instanceof Error ? error.message : String(error);
       // A lost network response can happen after the database committed. Read
       // the reservation back before telling the administrator that it failed.
       let actualStatus = "";
