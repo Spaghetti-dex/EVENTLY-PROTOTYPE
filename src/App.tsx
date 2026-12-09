@@ -2926,7 +2926,7 @@ function ReservationFlow({
                 </div>
                 {["Room Accommodation", "Resort Venue Only"].includes(service) && <div className="booking-policy-notice"><strong>VENICE Resort · Sariaya, Quezon</strong><p>{sariayaLocation}. This is separate from the three Events Place locations on Daffodil and Amarillo Streets.</p>{service === "Resort Venue Only" && <p>Choose Aircon or Non-Aircon venue rental. Catering is not included; Pool Access is optional for ₱5,000. Venue capacity requires Owner confirmation.</p>}</div>}
                 {service === "Catering" && <div className="booking-policy-notice"><strong>Cancellation and Rescheduling Policy</strong><p>Cancellation and rescheduling requests must be submitted at least three (3) calendar days before the service date in Asia/Manila. Collected deposits are non-refundable. Rescheduling requires availability and management approval.</p></div>}
-                {selectedMainCategory === "Staycation" && <div className="booking-policy-notice"><strong>Payment Policy</strong><p>Customers must submit the required 30% down payment within 24 hours after creating their reservation. Payment is subject to Administrator verification. Reservations without timely payment submission may be automatically cancelled.</p></div>}
+                {selectedMainCategory === "Staycation" && <div className="booking-policy-notice"><strong>Payment Policy</strong><p>Customers must submit the required 30% down payment by 11:59 PM on the event date (Asia/Manila). Payment is subject to Administrator verification. Reservations without timely payment submission may be automatically cancelled.</p></div>}
                 {service === "Event" ? <div className="event-venue-package-grid" aria-label="Three venue-only events places">
                   {[...packageOptions].sort((left,right) => String(left.name).localeCompare(String(right.name))).map((venue) => {
                     const selected = selectedPackageId === venue.id;
@@ -3228,7 +3228,7 @@ function ReservationFlow({
                   <p>Review your booking before reserving the schedule.</p>
                 </div>
                 {service === "Catering" && <div className="booking-policy-notice"><strong>Cancellation and Rescheduling Policy</strong><p>Cancellation and rescheduling requests must be submitted at least three (3) calendar days before the service date in Asia/Manila. Collected deposits are non-refundable. Rescheduling requires availability and management approval.</p></div>}
-                {selectedMainCategory === "Staycation" && <div className="booking-policy-notice"><strong>Payment Policy</strong><p>Submit the required 30% down payment within 24 hours after creating your reservation. Payment is subject to Administrator verification. Reservations without timely payment submission may be automatically cancelled.</p></div>}
+                {selectedMainCategory === "Staycation" && <div className="booking-policy-notice"><strong>Payment Policy</strong><p>Submit the required 30% down payment by 11:59 PM on the event date (Asia/Manila). Payment is subject to Administrator verification. Reservations without timely payment submission may be automatically cancelled.</p></div>}
                 <div className="review-banner">
                   <PhotoPlaceholder context={`${selectedPackageLabel || "Selected"} Package Photo`} compact className="review-booking-photo" />
                   <div>
@@ -3287,9 +3287,9 @@ function ReservationFlow({
                 <div className="booking-step__heading">
                   <span>Step {progressIndex + 1} of {steps.length}</span>
                   <h3>Reserve your schedule</h3>
-                  <p>Your schedule can be reserved now. Submit payment proof here, or finish booking first and pay from Booking History within 24 hours.</p>
+                  <p>Your schedule can be reserved now. Submit payment proof here, or finish booking first and pay from Booking History by 11:59 PM on the event date (Asia/Manila).</p>
                 </div>
-                {selectedMainCategory === "Staycation" && <div className="booking-policy-notice"><strong>Payment Policy</strong><p>Submit the required 30% down payment within 24 hours after creating your reservation. Payment is subject to Administrator verification. Timely submitted proof remains subject to Administrator review. Reservations without timely payment submission may be automatically cancelled.</p></div>}
+                {selectedMainCategory === "Staycation" && <div className="booking-policy-notice"><strong>Payment Policy</strong><p>Submit the required 30% down payment by 11:59 PM on the event date (Asia/Manila). Payment is subject to Administrator verification. Timely submitted proof remains subject to Administrator review. Reservations without timely payment submission may be automatically cancelled.</p></div>}
                 {demoPaymentMode && <div className="booking-demo-payment-note"><strong>Demo Payment — No Actual Money Transfer</strong><span>This capstone demonstration records sample payment information for administrator review only. Do not send real funds based on this demo screen.</span></div>}
                 <div className="booking-payment-summary">
                   <div><span>Package or service</span><strong>{bookingSummaryCategory(service, cateringChoice, staycationChoice)} · {selectedPackageLabel}</strong></div>
@@ -3341,7 +3341,7 @@ function ReservationFlow({
                   <p>Your schedule has been reserved. Please submit your required deposit by 11:59 PM on the event date (Asia/Manila) to secure your booking.</p>
                 </header>
                 {service === "Catering" && <div className="booking-policy-notice"><strong>Cancellation and Rescheduling Policy</strong><p>Cancellation and rescheduling requests must be submitted at least three (3) calendar days before the service date in Asia/Manila. Collected deposits are non-refundable. Rescheduling requires availability and management approval.</p></div>}
-                {selectedMainCategory === "Staycation" && <div className="booking-policy-notice"><strong>Payment Policy</strong><p>Submit the required 30% down payment within 24 hours after creating your reservation. Payment is subject to Administrator verification. Timely submitted proof remains subject to Administrator review. Reservations without timely payment submission may be automatically cancelled.</p></div>}
+                {selectedMainCategory === "Staycation" && <div className="booking-policy-notice"><strong>Payment Policy</strong><p>Submit the required 30% down payment by 11:59 PM on the event date (Asia/Manila). Payment is subject to Administrator verification. Timely submitted proof remains subject to Administrator review. Reservations without timely payment submission may be automatically cancelled.</p></div>}
                 {demoPaymentMode && confirmationReceiptSaved && <div className="booking-demo-payment-note"><strong>Demo Payment — No Actual Money Transfer</strong><span>Your sample reference and receipt are demonstration data only.</span></div>}
                 <div className="confirmation__status-grid" aria-label="Current payment and booking status">
                   <article className="confirmation__status-card"><span>Payment Status</span><strong>{confirmationStatusLabel(confirmationStatuses.payment, "Unpaid · deposit due")}</strong></article>
